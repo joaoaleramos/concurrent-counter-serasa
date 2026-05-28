@@ -1,0 +1,28 @@
+# Compiled binaries
+/bin/
+/demo
+/concurrent-counter
+*.exe
+*.out
+
+# Test & profiling artifacts
+*.test
+coverage.out
+coverage.html
+*.prof
+cpu.prof
+mem.prof
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Claude Code working state
+.claude/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
