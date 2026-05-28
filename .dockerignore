@@ -1,0 +1,16 @@
+# Keep the build context small and reproducible.
+.git
+.github
+.idea
+.vscode
+*.swp
+*~
+
+bin/
+coverage.out
+coverage.html
+*.test
+*.prof
+
+# Editor / OS noise
+.DS_Store
