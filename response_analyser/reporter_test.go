@@ -197,6 +197,80 @@ func TestReporter_FinalFlushOnShutdown(t *testing.T) {
 	})
 }
 
+// TestReporter_HangingWriterDoesNotBlockOthers exercises the
+// network-timeout-during-normal-operation contract: a subscriber whose
+// Write blocks indefinitely (e.g. a stuck net.Conn) must not block
+//
+//   - the hotpath (Analyse keeps working),
+//   - other subscribers (they keep receiving reports),
+//   - the broadcaster (snapshots keep being taken),
+//
+// AND the shutdown path still terminates within the ctx deadline by
+// proactively closing the stuck writer.
+//
+// This uses real time (not testing/synctest) because the hangingWriter
+// helper polls with time.Sleep, which interacts awkwardly with the
+// virtual clock — real sleeps with short intervals are reliable here.
+func TestReporter_HangingWriterDoesNotBlockOthers(t *testing.T) {
+	e := New(WithBaseInterval(50 * time.Millisecond)).(*exporter)
+
+	// Hanging writer: Write blocks until Close is called on it.
+	// Simulates a net.Conn whose remote end has gone away.
+	hang := &hangingWriter{}
+	hang.blockWrites.Store(true)
+
+	// Normal writer: must keep receiving reports despite the hanging one.
+	normal := newBufWriter()
+
+	if err := e.Subscribe(hang, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Subscribe(normal, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hotpath: feed some codes before any reporting tick fires.
+	e.Analyse([]byte("alpha\nbeta"))
+
+	// Let several reporting ticks fire while the hanging writer is stuck
+	// inside its blocking Write. The normal subscriber should be receiving.
+	time.Sleep(300 * time.Millisecond)
+
+	// Hotpath still works — Analyse never blocked even though one
+	// subscriber's writer was/is stuck.
+	e.Analyse([]byte("gamma"))
+	e.Flush()
+	counts := e.GetCurrentCounts()
+	if counts["alpha"] != 1 {
+		t.Errorf("counts[alpha]=%d, want 1 (hotpath may have been blocked)", counts["alpha"])
+	}
+	if counts["beta"] != 1 {
+		t.Errorf("counts[beta]=%d, want 1", counts["beta"])
+	}
+	if counts["gamma"] != 1 {
+		t.Errorf("counts[gamma]=%d, want 1 (Analyse after stuck subscriber)", counts["gamma"])
+	}
+
+	// Normal subscriber received reports despite hanging one being stuck.
+	if len(normal.Bytes()) == 0 {
+		t.Errorf("normal subscriber was starved by the hanging subscriber — broadcaster is serializing on slow consumers")
+	}
+
+	// Shutdown with a deadline shorter than the hanging writer's release
+	// time. We expect DeadlineExceeded; we also expect the proactive
+	// Close() in Shutdown's timeout branch to have fired so the stuck
+	// goroutine eventually unblocks (no permanent leak).
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := e.Shutdown(ctx)
+	if err != context.DeadlineExceeded {
+		t.Errorf("Shutdown: got %v, want context.DeadlineExceeded", err)
+	}
+	if !hang.closed.Load() {
+		t.Errorf("hanging writer should have been Closed proactively in Shutdown's timeout branch")
+	}
+}
+
 // _ assertion: bufWriter conforms to io.WriteCloser.
 var _ io.WriteCloser = (*bufWriter)(nil)
 var _ io.WriteCloser = (*errWriter)(nil)

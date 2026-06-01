@@ -5,10 +5,52 @@ import (
 	"testing"
 )
 
-// BenchmarkAnalyse_FastPath measures steady-state cost of Analyse once
-// all keys are warm. Expect 0 B/op, 0 allocs/op.
-func BenchmarkAnalyse_FastPath(b *testing.B) {
+// BenchmarkAnalyse_Async_FastPath measures the default (spec-literal)
+// async ingest path: Analyse copies into a pooled buffer and sends it
+// over a channel for the ingester worker to apply.
+func BenchmarkAnalyse_Async_FastPath(b *testing.B) {
 	e := New().(*exporter)
+	defer func() { _ = e.Shutdown(nilCtx()) }()
+	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
+	// Warm the buffer pool and the counter shards.
+	for i := 0; i < 1000; i++ {
+		e.Analyse(blob)
+	}
+	e.Flush()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		e.Analyse(blob)
+	}
+}
+
+// BenchmarkAnalyse_Async_Parallel measures async ingest under parallel
+// producers — the real-world shape (100 goroutines competing on a
+// single ingest channel).
+func BenchmarkAnalyse_Async_Parallel(b *testing.B) {
+	e := New().(*exporter)
+	defer func() { _ = e.Shutdown(nilCtx()) }()
+	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
+	for i := 0; i < 1000; i++ {
+		e.Analyse(blob)
+	}
+	e.Flush()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			e.Analyse(blob)
+		}
+	})
+}
+
+// BenchmarkAnalyse_Sync_FastPath measures the opt-in sync ingest path:
+// Analyse increments the counter inline. Strictly zero-alloc and the
+// fastest per-call mode (skips the channel send and the buffer copy).
+func BenchmarkAnalyse_Sync_FastPath(b *testing.B) {
+	e := New(WithSyncIngest()).(*exporter)
 	defer func() { _ = e.Shutdown(nilCtx()) }()
 	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
 	e.Analyse(blob) // warm up
@@ -20,10 +62,12 @@ func BenchmarkAnalyse_FastPath(b *testing.B) {
 	}
 }
 
-// BenchmarkAnalyse_Parallel simulates 100s of goroutines hammering the
-// counter — the actual hot-path shape.
-func BenchmarkAnalyse_Parallel(b *testing.B) {
-	e := New().(*exporter)
+// BenchmarkAnalyse_Sync_Parallel measures sync ingest under parallel
+// producers. Contention is distributed across the 256 sharded RWMutexes
+// of the counter, so throughput scales much better than the single
+// ingest-channel mutex of the async mode.
+func BenchmarkAnalyse_Sync_Parallel(b *testing.B) {
+	e := New(WithSyncIngest()).(*exporter)
 	defer func() { _ = e.Shutdown(nilCtx()) }()
 	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
 	e.Analyse(blob) // warm up

@@ -30,10 +30,10 @@ const cacheLineBytes = 64
 //
 // _pad keeps each shard on its own cache line.
 type shard struct {
-	mu  sync.RWMutex
-	m   map[string]*atomic.Uint64
-	_   [cacheLineBytes - 24]byte // pad mu(24B on 64-bit) + map header to a full line
-	_   [cacheLineBytes]byte      // trailing pad as a defensive belt
+	mu sync.RWMutex              // 24B on 64-bit (state + writerSem + readerSem + readerCount + readerWait)
+	m  map[string]*atomic.Uint64 // 8B (map is a pointer to runtime.hmap)
+	_  [cacheLineBytes - 32]byte // pad to one full cache line (24+8+32 = 64)
+	_  [cacheLineBytes]byte      // belt: forces the next shard to start on the next line
 }
 
 // counter is a fixed-size array of shards plus a maphash seed.

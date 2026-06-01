@@ -12,7 +12,12 @@ import (
 // ExampleNew demonstrates basic usage: feed a blob into the hotpath,
 // inspect the cumulative counts, then shut down gracefully.
 func ExampleNew() {
-	e := response_analyser.New()
+	// Default is the async ingest pipeline (producer-consumer with a
+	// buffered channel between Analyse and the counter — per the
+	// challenge's architecture guide). For a deterministic example we
+	// use the opt-in sync mode so the counts are visible immediately
+	// after Analyse without needing to Flush.
+	e := response_analyser.New(response_analyser.WithSyncIngest())
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

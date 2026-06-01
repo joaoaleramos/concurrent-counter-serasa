@@ -44,3 +44,51 @@ func putReportBuf(bp *[]byte) {
 	}
 	reportBufPool.Put(bp)
 }
+
+// maxPooledKeys bounds the keys-slice pool the same way buffer pool is
+// bounded: a one-time peak in cardinality shouldn't pin large slices
+// forever.
+const maxPooledKeys = 1 << 16 // 65,536 keys
+
+// reportKeysPool reuses []string slices for the keys slice we materialize
+// in serializeReport. Each report tick we sort the snapshot's keys to
+// produce deterministic output; without a pool, that's one make([]string)
+// per report per subscriber.
+//
+// This is the second pooled object type — the buffer pool covers the
+// rendered byte output; this pool covers the intermediate keys slice.
+// Both are off-hotpath but together they hold all of report-tick's
+// per-cycle allocations to zero in steady state.
+//
+// Same *[]string-vs-[]string trick as reportBufPool: pointer is one word,
+// fits inline in interface; raw slice header is three words and would
+// box on Put.
+var reportKeysPool = sync.Pool{
+	New: func() any {
+		s := make([]string, 0, 64)
+		return &s
+	},
+}
+
+// getReportKeys returns a *[]string with len=0 and capacity reused.
+func getReportKeys() *[]string {
+	sp := reportKeysPool.Get().(*[]string)
+	*sp = (*sp)[:0]
+	return sp
+}
+
+// putReportKeys returns a keys slice to the pool. Slices larger than
+// maxPooledKeys are dropped to bound steady-state pool memory.
+// Important: we reset to length 0 BEFORE putting back so the pool
+// doesn't pin references to the previous report's string keys
+// (preventing the old snapshot map from being GC'd).
+func putReportKeys(sp *[]string) {
+	if sp == nil {
+		return
+	}
+	if cap(*sp) > maxPooledKeys {
+		return
+	}
+	*sp = (*sp)[:0]
+	reportKeysPool.Put(sp)
+}

@@ -12,6 +12,7 @@ func TestAnalyse_ChallengeExample(t *testing.T) {
 	defer mustShutdown(t, e)
 
 	e.Analyse([]byte("AU_ieu13\n103956\nghgqb\n10002\na012ne"))
+	e.Flush()
 	got := e.GetCurrentCounts()
 	want := map[string]uint64{
 		"AU_ieu13": 1,
@@ -45,6 +46,7 @@ func TestAnalyse_EdgeCases(t *testing.T) {
 			e := New().(*exporter)
 			defer mustShutdown(t, e)
 			e.Analyse(tt.input)
+			e.Flush()
 			if got := e.GetCurrentCounts(); !equalCounts(got, tt.want) {
 				t.Errorf("counts = %v, want %v", got, tt.want)
 			}
@@ -58,6 +60,7 @@ func TestAnalyse_Accumulates(t *testing.T) {
 
 	e.Analyse([]byte("a\nb\na"))
 	e.Analyse([]byte("a\nc"))
+	e.Flush()
 	got := e.GetCurrentCounts()
 	want := map[string]uint64{"a": 3, "b": 1, "c": 1}
 	if !equalCounts(got, want) {
@@ -99,6 +102,7 @@ func TestAnalyse_Concurrent_ExactCounts(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+	e.Flush()
 
 	got := e.GetCurrentCounts()
 	expected := uint64(goroutines * perG)
@@ -123,8 +127,12 @@ func TestAnalyse_PostShutdownIsNoop(t *testing.T) {
 	}
 }
 
-func TestAnalyse_FastPath_ZeroAlloc(t *testing.T) {
-	e := New().(*exporter)
+// TestAnalyse_Sync_FastPath_ZeroAlloc asserts the inline (opt-in) sync
+// mode is exactly zero-allocation in steady state. The default (async)
+// mode pays a few allocations per call when the buffer pool is under
+// pressure from concurrent producers — see TestAnalyse_Async_LowAlloc.
+func TestAnalyse_Sync_FastPath_ZeroAlloc(t *testing.T) {
+	e := New(WithSyncIngest()).(*exporter)
 	defer mustShutdown(t, e)
 	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
 	// Warm up: ensure all keys are inserted (slow path) before measurement.
@@ -134,8 +142,34 @@ func TestAnalyse_FastPath_ZeroAlloc(t *testing.T) {
 		e.Analyse(blob)
 	})
 	if got != 0 {
-		t.Fatalf("Analyse fast path allocated %.2f allocs/op, want 0", got)
+		t.Fatalf("Analyse sync fast path allocated %.2f allocs/op, want 0", got)
 	}
+}
+
+// TestAnalyse_Async_LowAlloc characterizes (not asserts exact) the
+// async mode allocation profile. After warm-up the typical observation
+// is 0 allocs/op in steady state, but transient pool pressure or GC
+// cycles can occasionally allocate a buffer (sync.Pool drains on GC).
+// We tolerate up to 1 alloc/op on average — anything beyond that is a
+// regression.
+func TestAnalyse_Async_LowAlloc(t *testing.T) {
+	e := New().(*exporter) // default = async
+	defer mustShutdown(t, e)
+	blob := []byte("AU_ieu13\n103956\nghgqb\n10002\na012ne")
+	// Generous warm-up so the ingest buffer pool and the counter shards
+	// are both warm.
+	for i := 0; i < 10_000; i++ {
+		e.Analyse(blob)
+	}
+	e.Flush()
+
+	got := testing.AllocsPerRun(1000, func() {
+		e.Analyse(blob)
+	})
+	if got > 1.0 {
+		t.Fatalf("Analyse async path allocated %.2f allocs/op, want ≤ 1.0", got)
+	}
+	t.Logf("async Analyse: %.3f allocs/op (steady state)", got)
 }
 
 func TestNew_OptionsValidation(t *testing.T) {
@@ -163,6 +197,7 @@ func TestGetCurrentCounts_Independent(t *testing.T) {
 	e := New().(*exporter)
 	defer mustShutdown(t, e)
 	e.Analyse([]byte("a"))
+	e.Flush()
 	snap := e.GetCurrentCounts()
 	// Mutating the snapshot must not affect the exporter's state.
 	snap["a"] = 9_999

@@ -1,6 +1,7 @@
 package response_analyser
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"sort"
@@ -82,7 +83,18 @@ func (e *exporter) Subscribe(w io.WriteCloser, interval time.Duration) error {
 		interval: interval,
 		ch:       make(chan snapshot, e.cfg.reportBufSize),
 	}
-	e.subs = append(e.subs, sub)
+	// Copy-on-write publish: build a new slice with the new subscriber
+	// appended, then atomically swap the pointer. The broadcaster's
+	// read path (e.subs.Load) sees either the old slice or the new
+	// slice atomically — never a torn intermediate state.
+	var oldSubs []*subscriber
+	if old := e.subs.Load(); old != nil {
+		oldSubs = *old
+	}
+	newSubs := make([]*subscriber, len(oldSubs)+1)
+	copy(newSubs, oldSubs)
+	newSubs[len(oldSubs)] = sub
+	e.subs.Store(&newSubs)
 	e.subsMu.Unlock()
 
 	e.wg.Go(func() { e.runSubscriber(sub) })
@@ -111,25 +123,66 @@ func (e *exporter) Shutdown(ctx context.Context) error {
 	}
 	close(e.done)
 
-	// Snapshot subs under lock, then operate on the local slice.
+	// Wait for the broadcaster to actually exit BEFORE we touch
+	// subscriber channels. The broadcaster's select prefers `done` but
+	// can still be in the middle of fanning out a snapshot when we
+	// signal — racing with our close(s.ch) below would be a write/read
+	// collision on the channel's internal state (race detector flags
+	// it, and in unlucky timing the runtime would panic on send-after-
+	// close). Honoring the ordering here is cheap: the broadcaster
+	// returns within the current tick, and we already hold the
+	// shutdown lock via the CAS above.
+	<-e.broadcasterDone
+
+	// In async mode, wait for the ingester pool to drain any items that
+	// Analyse pushed before closed was set. Without this we'd build the
+	// final snapshot before in-flight counts had been applied, losing
+	// them silently — exactly the failure mode this whole architecture
+	// is designed to prevent. In sync mode the WaitGroup is unused and
+	// Wait returns immediately.
+	if !e.cfg.syncIngest {
+		e.ingestersWg.Wait()
+	}
+
+	// Snapshot subs under the writer lock (excludes a racing Subscribe),
+	// then operate on the local slice. Broadcaster has already exited
+	// (we waited for broadcasterDone above) so no concurrent reader.
 	e.subsMu.Lock()
-	subs := make([]*subscriber, len(e.subs))
-	copy(subs, e.subs)
+	var subs []*subscriber
+	if ptr := e.subs.Load(); ptr != nil {
+		subs = *ptr
+	}
 	e.subsMu.Unlock()
 
-	// Final flush: build one snapshot and hand it to each subscriber.
-	final := snapshot{counts: e.GetCurrentCounts(), seq: 0}
+	// Final flush. Each subscriber must receive its OWN map so it can
+	// return it to the pool independently after serializing — sharing
+	// one final map across subscribers would cause double-Put.
+	final := e.GetCurrentCounts()
 	for _, s := range subs {
-		// Drain any stale pending snapshot so the final one isn't dropped.
+		// Drain any stale pending snapshot so the final one isn't
+		// dropped, and return its map to the pool so it isn't garbage.
 		select {
-		case <-s.ch:
+		case stale := <-s.ch:
+			for k := range stale.counts {
+				delete(stale.counts, k)
+			}
+			e.pool.Put(stale.counts)
 		default:
 		}
+		// Fresh per-subscriber copy from the pool.
+		cp := e.pool.Get().(map[string]uint64)
+		for k := range cp {
+			delete(cp, k)
+		}
+		for k, v := range final {
+			cp[k] = v
+		}
 		select {
-		case s.ch <- final:
+		case s.ch <- snapshot{counts: cp, seq: 0}:
 		default:
 			// Subscriber's channel is closed/full and we can't enqueue —
-			// nothing we can do without blocking forever. Move on.
+			// return the map to the pool and move on.
+			e.pool.Put(cp)
 		}
 		close(s.ch) // tells the subscriber loop to drain and exit
 	}
@@ -150,6 +203,59 @@ func (e *exporter) Shutdown(ctx context.Context) error {
 			s.once.Do(func() { _ = s.w.Close() })
 		}
 		return ctx.Err()
+	}
+}
+
+// runIngester consumes the ingest channel populated by Analyse. Each
+// worker drains items, parses them via bytes.IndexByte, and applies
+// counter increments. When done is signaled the loop drains any
+// remaining items in the channel before exiting so we don't lose
+// counts that were already accepted.
+//
+// We use the standard select-with-done pattern. After the done branch
+// fires we fall through into a second drain loop that keeps reading
+// non-blockingly until the channel is empty.
+func (e *exporter) runIngester() {
+	for {
+		select {
+		case <-e.done:
+			// Drain remaining items deposited before close. Once empty,
+			// exit. We intentionally do NOT block on the channel here —
+			// new items can't arrive (closed gate keeps Analyse out).
+			for {
+				select {
+				case bp := <-e.ingestCh:
+					e.ingestApply(bp)
+				default:
+					return
+				}
+			}
+		case bp := <-e.ingestCh:
+			e.ingestApply(bp)
+		}
+	}
+}
+
+// ingestApply parses bp's contents and increments the counter, then
+// returns bp to the ingest pool. Symmetric to analyseSync's loop.
+// Decrements the inflight counter so Flush() can observe drain.
+func (e *exporter) ingestApply(bp *[]byte) {
+	defer e.inflight.Add(-1)
+	defer e.ingestPool.Put(bp)
+	content := *bp
+	for len(content) > 0 {
+		i := bytes.IndexByte(content, '\n')
+		if i < 0 {
+			if len(content) > 0 {
+				e.counter.shardFor(content).add(content)
+			}
+			return
+		}
+		if i > 0 {
+			tok := content[:i]
+			e.counter.shardFor(tok).add(tok)
+		}
+		content = content[i+1:]
 	}
 }
 
@@ -175,18 +281,26 @@ func (e *exporter) runBroadcaster() {
 			// (D / baseInterval) == 0.
 			tickIdx := uint64(now.UnixNano() / int64(e.cfg.baseInterval))
 
-			e.subsMu.Lock()
-			var due []*subscriber
-			for _, s := range e.subs {
+			// Lock-free read: Subscribe / Shutdown publish via
+			// atomic.Pointer so the broadcaster pays no mutex on the
+			// tick path. nil ptr means no subscriber has registered yet.
+			var subs []*subscriber
+			if ptr := e.subs.Load(); ptr != nil {
+				subs = *ptr
+			}
+			// Reuse dueBuf across ticks to avoid allocating a new slice
+			// every tick.
+			e.dueBuf = e.dueBuf[:0]
+			for _, s := range subs {
 				ratio := uint64(s.interval / e.cfg.baseInterval)
 				if ratio == 0 || tickIdx%ratio == 0 {
-					due = append(due, s)
+					e.dueBuf = append(e.dueBuf, s)
 				}
 			}
-			e.subsMu.Unlock()
-			if len(due) == 0 {
+			if len(e.dueBuf) == 0 {
 				continue
 			}
+			due := e.dueBuf
 
 			seq++
 			snap := e.pool.Get().(map[string]uint64)
@@ -195,23 +309,28 @@ func (e *exporter) runBroadcaster() {
 			}
 			e.counter.snapshot(snap)
 
-			// Each subscriber gets its OWN copy of the snapshot map: if
-			// we sent the same map to multiple subscribers, mutating it
-			// (e.g., during serialization, never — but defense in depth)
-			// would race, and pool reuse would corrupt readers. Copy is
-			// off the hot path so the cost is acceptable.
+			// Each subscriber gets its OWN copy of the snapshot map.
+			// The copy comes from the same pool the broadcaster uses
+			// for its local snapshot, and the subscriber returns it to
+			// the pool after serializing — steady-state reporting
+			// allocates zero maps.
 			for _, s := range due {
-				cp := make(map[string]uint64, len(snap))
+				cp := e.pool.Get().(map[string]uint64)
+				for k := range cp {
+					delete(cp, k)
+				}
 				for k, v := range snap {
 					cp[k] = v
 				}
 				select {
 				case s.ch <- snapshot{counts: cp, seq: seq}:
 				default:
-					// Slot full — drop this snapshot for this subscriber.
+					// Slot full — drop this snapshot for this subscriber
+					// and return the map to the pool so it isn't garbage.
 					// The counter itself never lost anything; only the
 					// intermediate report is dropped. The next due tick
 					// will send a fresher snapshot.
+					e.pool.Put(cp)
 				}
 			}
 			// Return the broadcaster-local snapshot to the pool.
@@ -221,19 +340,28 @@ func (e *exporter) runBroadcaster() {
 }
 
 // runSubscriber drains the subscriber's channel until it is closed,
-// serializes each snapshot, and writes it. A failed Write closes the
-// writer and exits — we treat a broken writer as a terminal condition
-// for that subscriber.
+// serializes each snapshot, and writes it. The snapshot map is returned
+// to the broadcaster's pool after each iteration so steady-state
+// reporting allocates zero maps. A failed Write closes the writer and
+// exits — we treat a broken writer as a terminal condition for that
+// subscriber.
 func (e *exporter) runSubscriber(s *subscriber) {
 	defer s.once.Do(func() { _ = s.w.Close() })
 	for snap := range s.ch {
 		bp := getReportBuf()
 		*bp = serializeReport(*bp, snap.counts)
-		if _, err := s.w.Write(*bp); err != nil {
-			putReportBuf(bp)
+		_, writeErr := s.w.Write(*bp)
+		putReportBuf(bp)
+		// Clear and return the snapshot map to the pool regardless of
+		// write outcome — leaving it for the GC would defeat the point
+		// of the pool.
+		for k := range snap.counts {
+			delete(snap.counts, k)
+		}
+		e.pool.Put(snap.counts)
+		if writeErr != nil {
 			return
 		}
-		putReportBuf(bp)
 	}
 }
 
@@ -245,13 +373,19 @@ func (e *exporter) runSubscriber(s *subscriber) {
 // Sorted by key so test assertions and on-the-wire diffing are stable.
 // Uses strconv.AppendUint to avoid the allocation a fmt.Fprintf would
 // incur. Returns the (possibly grown) buffer.
+//
+// Memory pooling: this function uses two pools — reportBufPool for the
+// rendered byte output (caller-provided here, but pooled at callsite)
+// and reportKeysPool for the intermediate []string we sort. In steady
+// state both are reused; the steady-state per-report allocation is zero.
 func serializeReport(buf []byte, counts map[string]uint64) []byte {
-	keys := make([]string, 0, len(counts))
+	kp := getReportKeys()
+	defer putReportKeys(kp)
 	for k := range counts {
-		keys = append(keys, k)
+		*kp = append(*kp, k)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	sort.Strings(*kp)
+	for _, k := range *kp {
 		buf = append(buf, k...)
 		buf = append(buf, ' ')
 		buf = strconv.AppendUint(buf, counts[k], 10)
